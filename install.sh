@@ -193,6 +193,24 @@ choose_model() {
 
 choose_model
 
+# The device tree is authoritative on COSMOS. The wrong pin table is dangerous:
+# the CC2's outage sensor pin powers the bed controller on a CC1.
+BOARD_FILE="${POWER_LOSS_BOARD_FILE:-/proc/device-tree/model}"
+BOARD=""
+if [ -r "$BOARD_FILE" ]; then
+    case "$(tr -d '\000' <"$BOARD_FILE" | tr 'A-Z' 'a-z')" in
+        *"centauri carbon 2"*) BOARD=cc2 ;;
+        *"centauri carbon"*)   BOARD=cc1 ;;
+    esac
+fi
+if [ -n "$BOARD" ] && [ "$MODEL" != custom ] && [ "$MODEL" != "$BOARD" ]; then
+    die "this printer is a $BOARD, not a $MODEL"
+fi
+
+# CANVAS needs no option: the module finds it when Klipper starts.
+CANVAS=0
+if [ "$(config-manager extras elegoo_canvas 2>/dev/null)" = True ]; then CANVAS=1; fi
+
 if [ "$MODEL" = custom ]; then
     [ -n "$SENSOR" ] || { ask "Outage-detect GPIO number: "; SENSOR=$REPLY; }
     [ -n "$CHARGE" ] || { ask "Supercap charge-enable GPIO number: "; CHARGE=$REPLY; }
@@ -205,7 +223,12 @@ if [ "$MODEL" = custom ]; then
         || die "the rail GPIO must not be the sensor or charge pin"
 fi
 
-say "Installing for: $MODEL"
+if [ "$CANVAS" -eq 1 ]; then
+    say "Installing for: $MODEL with CANVAS"
+else
+    say "Installing for: $MODEL"
+    say "CANVAS is not enabled in cosmos.conf. If you add one later, nothing needs reinstalling."
+fi
 if [ "$MODEL" = cc2 ]; then
     warn "CC2 support is partly tested: the outage sensor was confirmed on one CC2, but the charge pin"
     warn "and a full save/resume are not independently verified."
@@ -382,12 +405,15 @@ fi
 
 say ""
 say "Next steps:"
-say "  1. When NO print is running, restart Klipper: run RESTART in the web console."
-say '     Or type "reboot" here to restart the whole printer (this also confirms the mount persists).'
+say '  1. When NO print is running, restart the whole printer: type "reboot" here.'
+say "     (RESTART in the web console is not enough after an update: Klipper keeps the old module loaded.)"
 say "     The installer never restarts anything for you."
 say "  2. Run POWER_LOSS_STATUS in the console; after ~30 s it should show charge_done=True."
 if [ "$MODEL" = cc2 ]; then
     say "  3. CC2: verify the sensor with POWER_LOSS_TEST_READ N=100 before trusting a save."
+fi
+if [ "$CANVAS" -eq 1 ]; then
+    say "  CANVAS: POWER_LOSS_STATUS should also show canvas=yes and the loaded lane."
 fi
 say "  To remove everything later:"
 say "     curl -fsSL $RAW_BASE/install.sh | sh -s -- --uninstall"
