@@ -42,9 +42,13 @@
 #   custom Any other board: sensor_gpio and charge_gpio must be set
 #          explicitly, and rail_gpio should be set so it is guarded.
 #
+# CANVAS (or any other unit driven by the AFC add-on in COSMOS) is detected
+# automatically on every model. The active lane is saved with the print state
+# and reloaded before the print resumes. See the README's CANVAS section.
+#
 # printer.cfg (CC1; the pins shown are the CC1 defaults):
 #   [power_loss]
-#   printer_model: cc1
+#   printer_model: cc1         # default: detected from the device tree
 #   sensor_gpio: 192
 #   charge_gpio: 65
 #   #rail_gpio: 203             # line that must never be touched
@@ -59,7 +63,8 @@
 #   move_temp: 200.0
 #   wipe: True                 # run the tray wipe pattern (CC1 coordinates)
 #   tray_macro: MOVE_TO_TRAY   # macro that parks at the purge tray; blank
-#                              # skips it
+#                              # skips it. Leave it unset on a CC2 or with
+#                              # CANVAS to use the firmware's PURGE macro.
 #   #invert_sensor: False
 #
 # Commands:
@@ -79,6 +84,8 @@ import subprocess
 
 GPIO_SYSFS = "/sys/class/gpio"
 GPIO_CHIP_PATH = "/dev/gpiochip0"
+BOARD_MODEL_PATH = "/proc/device-tree/model"
+SCAN_CHUNK = 128 * 1024                # bytes of gcode searched per reactor turn
 
 # ---- GPIO character device v1 uAPI (linux/gpio.h), stdlib only ----
 _HANDLE_INPUT = 1 << 0
@@ -134,6 +141,20 @@ MODEL_PROFILES = {
 }
 
 
+def detect_board():
+    """cc1 / cc2 from the device tree, or None if it isn't recognized."""
+    try:
+        with open(BOARD_MODEL_PATH, "rb") as f:
+            name = f.read().decode("utf-8", "ignore").lower()
+    except OSError:
+        return None
+    if "centauri carbon 2" in name:
+        return "cc2"
+    if "centauri carbon" in name:
+        return "cc1"
+    return None
+
+
 class SysfsGpio:
     """Minimal sysfs GPIO. Klipper's pin system only covers MCU pins;
     these live on the host SoC."""
@@ -168,8 +189,16 @@ class PowerLoss:
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
 
+        board = detect_board()
         self.model = config.getchoice(
-            "printer_model", {m: m for m in MODEL_PROFILES}, "cc1")
+            "printer_model", {m: m for m in MODEL_PROFILES}, board or "cc1")
+        # The pin tables overlap dangerously: the CC2 sensor pin (GPIO 201)
+        # powers the bed MCU on a CC1. Never touch the wrong board's pins.
+        if (board is not None and self.model != "custom"
+                and self.model != board):
+            raise config.error(
+                "power_loss: printer_model is '%s' but this printer is a "
+                "'%s'. Fix or remove printer_model." % (self.model, board))
         profile = MODEL_PROFILES[self.model]
 
         sensor = config.getint("sensor_gpio", profile["sensor_gpio"],
@@ -206,8 +235,10 @@ class PowerLoss:
         self.charge_line = charge
         self.rail_line = rail
 
-        self.tray_macro = config.get("tray_macro",
-                                     profile["tray_macro"]).strip()
+        tray_macro = config.get("tray_macro", None)
+        self.tray_macro_set = tray_macro is not None
+        self.tray_macro = (tray_macro if self.tray_macro_set
+                           else profile["tray_macro"]).strip()
         self.do_wipe = config.getboolean("wipe", profile["wipe"])
         if self.do_wipe and self.model != "cc1":
             raise config.error(
@@ -242,6 +273,12 @@ class PowerLoss:
         self.last_seen_layer = None
         self.outage_since = None      # monotonic time outage first seen
         self.debounce_timer = None
+        self.afc = None               # AFC add-on (drives CANVAS), if loaded
+        self.extruder_heater = None
+        self.fan = None
+        self.print_target = None      # nozzle target while really printing
+        self.print_fan = None         # part fan while really printing
+        self.z_declared = False       # a resume attempt already set Z
 
         # Edge events must be requested BEFORE any sysfs export of the
         # sensor line: a GPIO line has one exclusive kernel owner.
@@ -359,6 +396,15 @@ class PowerLoss:
     # Lifecycle
     # ------------------------------------------------------------------
     def _handle_ready(self):
+        self.afc = self.printer.lookup_object("AFC", None)
+        self.fan = self.printer.lookup_object("fan", None)
+        try:
+            heaters = self.printer.lookup_object("heaters")
+            self.extruder_heater = heaters.lookup_heater("extruder")
+        except Exception as e:
+            logging.warning("power_loss: no extruder heater: %s", e)
+        logging.info("power_loss: CANVAS/AFC %s",
+                     "detected" if self.afc is not None else "not present")
         if self._probe_save_path():
             logging.info("power_loss: state file location %s is writable",
                          self.save_path)
@@ -393,27 +439,30 @@ class PowerLoss:
     def _show_resume_prompt(self, eventtime):
         if self.prompt_attempts_left <= 0 or not os.path.exists(self.save_path):
             return self.reactor.NEVER
+        if self.afc is not None and not self.afc.prep_done:
+            # CANVAS doesn't know its lanes until PREP has finished.
+            return eventtime + 1.
         self.prompt_attempts_left -= 1
-        msgs = [
-            "action:prompt_begin Interrupted Print",
-            "action:prompt_text A power outage was detected during a print. "
+        self._respond_action(
+            "prompt_begin Interrupted Print",
+            "prompt_text A power outage was detected during a print. "
             "Resume precisely, resume from the last completed layer "
             "(safer, repeats part of a layer), or discard?",
-            "action:prompt_footer_button Resume Precise|POWER_LOSS_RESUME",
-            "action:prompt_footer_button Resume Safe|"
+            "prompt_footer_button Resume Precise|POWER_LOSS_RESUME",
+            "prompt_footer_button Resume Safe|"
             "POWER_LOSS_RESUME_SAFE|primary",
-            "action:prompt_footer_button Discard|POWER_LOSS_DISCARD",
-            "action:prompt_show",
-        ]
-        try:
-            for m in msgs:
-                self.gcode.run_script_from_command(
-                    'RESPOND TYPE=command MSG="%s"' % m)
-        except Exception as e:
-            logging.error("power_loss: prompt failed: %s", e)
+            "prompt_footer_button Discard|POWER_LOSS_DISCARD",
+            "prompt_show")
         if self.prompt_attempts_left <= 0:
             return self.reactor.NEVER
         return eventtime + 3.
+
+    def _respond_action(self, *actions):
+        # Same output as RESPOND TYPE=command. Written directly because a
+        # timer doesn't hold the G-code lock, and current Kalico refuses
+        # run_script_from_command() without it.
+        for action in actions:
+            self.gcode.respond_raw("// action:%s" % action)
 
     # ------------------------------------------------------------------
     # Polling / event handling
@@ -433,6 +482,7 @@ class PowerLoss:
             logging.info("power_loss: supercap charge complete")
 
         self._check_layer_change()
+        self._track_print_values(eventtime)
 
         if self.sensor_pin is not None and not self.saved_already:
             raw = self._read_level()
@@ -503,7 +553,11 @@ class PowerLoss:
             layer = info.get("current_layer")
         except Exception:
             return
-        if layer is None or layer == self.last_seen_layer:
+        if layer is None:
+            # A file was (re)loaded: the old checkpoint is another print's.
+            self.last_seen_layer = self.last_checkpoint = None
+            return
+        if layer == self.last_seen_layer:
             return
         self.last_seen_layer = layer
         snap = self._snapshot_position()
@@ -511,16 +565,61 @@ class PowerLoss:
             snap["layer"] = layer
             self.last_checkpoint = snap
 
+    def _is_paused(self):
+        pr = self.printer.lookup_object("pause_resume", None)
+        return pr is not None and bool(pr.is_paused or pr.pause_command_sent)
+
+    def _in_toolchange(self):
+        return self.afc is not None and bool(self.afc.in_toolchange)
+
+    def _track_print_values(self, eventtime):
+        """Remember nozzle target and fan speed while the print itself is
+        running. PAUSE cools the nozzle, and both PAUSE and a CANVAS filament
+        change switch the fan off; neither value belongs in the saved state."""
+        if self._print_state() != "printing" or self._is_paused():
+            return
+        if self.extruder_heater is not None:
+            self.print_target = self.extruder_heater.target_temp
+        if self.fan is not None and not self._in_toolchange():
+            self.print_fan = self.fan.get_status(eventtime).get("speed")
+
+    def _parked_state(self, gcode_move):
+        """While paused or changing filament the toolhead is away from the
+        part. Return the G-code state saved before it left, or None."""
+        paused = self._is_paused()
+        afc = self.afc
+        if (afc is not None and afc.position_saved
+                and (paused or afc.in_toolchange)):
+            return {"last_position": afc.last_gcode_position,
+                    "base_position": afc.base_position,
+                    "speed_factor": afc.speed_factor,
+                    "extrude_factor": afc.extrude_factor,
+                    "absolute_extrude": afc.absolute_extrude}
+        pr = self.printer.lookup_object("pause_resume", None)
+        if pr is not None and pr.is_paused:
+            return gcode_move.saved_states.get("PAUSE_STATE")
+        return None
+
     def _snapshot_position(self):
         snap = {}
         now = self.reactor.monotonic()
         try:
             gm = self.printer.lookup_object("gcode_move")
-            st = gm.get_status(now)
-            snap["gcode_position"] = list(st["gcode_position"])
-            snap["speed_factor"] = st.get("speed_factor")
-            snap["absolute_extrude"] = st.get("absolute_extrude")
+            parked = self._parked_state(gm)
+            if parked is not None:
+                pos = [l - b for l, b in zip(parked["last_position"][:4],
+                                             parked["base_position"][:4])]
+                pos[3] /= parked["extrude_factor"]
+                snap["gcode_position"] = pos
+                snap["speed_factor"] = parked["speed_factor"] * 60.
+                snap["absolute_extrude"] = parked["absolute_extrude"]
+            else:
+                st = gm.get_status(now)
+                snap["gcode_position"] = list(st["gcode_position"])
+                snap["speed_factor"] = st.get("speed_factor")
+                snap["absolute_extrude"] = st.get("absolute_extrude")
         except Exception:
+            logging.exception("power_loss: can't read the G-code position")
             try:
                 th = self.printer.lookup_object("toolhead")
                 snap["gcode_position"] = list(th.get_position())
@@ -532,11 +631,18 @@ class PowerLoss:
             snap["file_position"] = vsd.file_position
         except Exception:
             return None
+        snap["extruder_target"] = self.print_target
+        snap["fan_speed"] = self.print_fan
+        if self.afc is not None:
+            # Mid-change the loaded lane is meaningless; the resume works out
+            # the wanted one from the G-code file instead.
+            snap["toolchange"] = self._in_toolchange()
+            snap["lane"] = None if snap["toolchange"] else self.afc.current
         return snap
 
     def _collect_state(self):
         now = self.reactor.monotonic()
-        state = {"timestamp": time.time()}
+        state = {"timestamp": time.time(), "canvas": self.afc is not None}
         try:
             heaters = self.printer.lookup_object("heaters")
             for name in ("extruder", "heater_bed"):
@@ -568,6 +674,7 @@ class PowerLoss:
         if self.saved_already:
             return
         self.saved_already = True
+        self.z_declared = False
         logging.warning("power_loss: OUTAGE DETECTED")
 
         printing = self._print_state() in ("printing", "paused")
@@ -588,7 +695,9 @@ class PowerLoss:
             logging.info("power_loss: not printing, skipping state save")
 
         try:
-            self.gcode.run_script_from_command("TURN_OFF_HEATERS")
+            # Not through G-code: a filament change can hold the G-code lock
+            # for minutes, and without the lock Kalico rejects the command.
+            self.printer.lookup_object("heaters").turn_off_all_heaters()
         except Exception as e:
             logging.error("power_loss: heaters off failed: %s", e)
 
@@ -627,46 +736,276 @@ class PowerLoss:
     # ------------------------------------------------------------------
     # Resume
     # ------------------------------------------------------------------
+    def _scan_back(self, f, end, tokens, accept):
+        """Search backwards from offset end for the last line that starts
+        with one of tokens and satisfies accept(line). Yields to the reactor
+        between chunks: blocking it for seconds makes the MCUs shut down with
+        "Timer too close". Returns the line, or None."""
+        while end > 0:
+            start = max(0, end - SCAN_CHUNK)
+            f.seek(start)
+            data = f.read(end - start)
+            if start > 0:
+                # Leave a partial first line for the next chunk.
+                cut = data.find(b"\n") + 1
+                if cut == 0:
+                    cut = len(data)      # one huge line: not G-code we need
+                    end = start
+                else:
+                    end = start + cut
+                data = data[cut:]
+            else:
+                end = 0
+            best = None
+            for token in tokens:
+                pos = data.rfind(token)
+                while pos >= 0 and (best is None or pos > best[0]):
+                    bol = data.rfind(b"\n", 0, pos) + 1
+                    eol = data.find(b"\n", pos)
+                    line = data[pos:eol if eol >= 0 else len(data)]
+                    line = line.decode("utf-8", "ignore").strip()
+                    if not data[bol:pos].strip() and accept(line):
+                        best = (pos, line)
+                        break
+                    pos = data.rfind(token, 0, pos)
+            if best is not None:
+                return best[1]
+            self.reactor.pause(self.reactor.monotonic() + 0.001)
+        return None
+
     def _derive_extrude_state(self, file_path, file_position):
-        """Replay the gcode file up to file_position to find the extrude
-        mode (M82/M83) and last absolute E. Returns (last_e, absolute)
-        or (None, None) if unreadable."""
-        absolute = True
-        last_e = None
-        e_re = re.compile(r"E(-?[0-9.]+)")
+        """Find the extrude mode (M82/M83) and last absolute E in effect at
+        file_position. Returns (last_e, absolute); either is None if the file
+        doesn't say."""
+        e_re = re.compile(r"[^;]*?\sE(-?[0-9.]+)", re.I)
+        move_re = re.compile(r"G(?:[0-3]|92)\s", re.I)
+        mode_re = re.compile(r"M8[23]\b", re.I)
         try:
             with open(file_path, "rb") as f:
-                read = 0
-                for raw in f:
-                    read += len(raw)
-                    if read > file_position:
-                        break
-                    line = raw.decode("utf-8", "ignore").strip().upper()
-                    if not line or line.startswith(";"):
-                        continue
-                    if line.startswith("M83"):
-                        absolute = False
-                    elif line.startswith("M82"):
-                        absolute = True
-                    elif line.startswith(("G0", "G1", "G92")):
-                        m = e_re.search(line)
-                        if m and (line.startswith("G92") or absolute):
-                            try:
-                                last_e = float(m.group(1))
-                            except ValueError:
-                                pass
-        except OSError as e:
+                mode = self._scan_back(f, file_position,
+                                       (b"M82", b"M83", b"m82", b"m83"),
+                                       mode_re.match)
+                absolute = None if mode is None else mode[2] == "2"
+                if absolute is False:
+                    return None, False
+                line = self._scan_back(
+                    f, file_position, (b"G", b"g"),
+                    lambda l: move_re.match(l) and e_re.match(l))
+                if line is None:
+                    return None, absolute
+                return float(e_re.match(line).group(1)), absolute
+        except (OSError, ValueError) as e:
             logging.error("power_loss: gcode replay failed: %s", e)
             return None, None
-        return last_e, absolute
 
-    def _run(self, script):
-        self.gcode.run_script_from_command(script)
+    # ------------------------------------------------------------------
+    # CANVAS (AFC)
+    # ------------------------------------------------------------------
+    def _file_tool(self, file_path, file_position):
+        """The tool wanted at file_position, as (tool, line). line is the
+        T command itself when that is what file_position points at, i.e. the
+        file will run it again. Otherwise tool is the last one selected."""
+        tool_re = re.compile(r"T(\d+)(?=\s|;|$)", re.I)
+        start_re = re.compile(r"PRINT_START\b[^;]*\bTOOL=(\d+)", re.I)
+        with open(file_path, "rb") as f:
+            f.seek(file_position)
+            line = f.readline(4096).decode("utf-8", "ignore")
+            line = line.split(";")[0].strip()
+            m = tool_re.match(line)
+            if m:
+                return "T" + m.group(1), line
+            line = self._scan_back(
+                f, file_position,
+                (b"T", b"t", b"PRINT_START", b"print_start"),
+                lambda l: tool_re.match(l) or start_re.match(l))
+        if line is None:
+            return None, None
+        m = tool_re.match(line) or start_re.match(line)
+        return "T" + m.group(1), None
+
+    def _plan_canvas(self, gcmd, full, pkg):
+        """Work out which lane the print needs and check that CANVAS can
+        provide it, before anything heats or moves. Returns None when no lane
+        is involved, else a dict: lane, command (None if already loaded),
+        purge (length, None = firmware default), rerun (the file repeats the
+        tool change itself)."""
+        afc = self.afc
+        if afc is None:
+            if full.get("canvas"):
+                raise gcmd.error(
+                    "power_loss: this print used CANVAS, but CANVAS support "
+                    "is not loaded. Set elegoo_canvas = True in cosmos.conf, "
+                    "reboot, and resume again.")
+            return None
+        if not afc.prep_done:
+            raise gcmd.error("power_loss: CANVAS is still starting. Wait a "
+                             "few seconds and resume again.")
+        toolchange, name = pkg.get("toolchange"), pkg.get("lane")
+        bypass = afc.get_bypass_state()
+        if bypass and not name and not toolchange:
+            return None
+        if bypass:
+            raise gcmd.error("power_loss: this print used CANVAS, but the "
+                             "bypass is on. Turn it off and resume again.")
+
+        command, purge, rerun = None, self.purge_mm, False
+        if toolchange or "lane" not in pkg:
+            tool, line = self._file_tool(pkg["file_path"],
+                                         pkg["file_position"])
+            name = afc.tool_cmds.get(tool)
+            if name is None:
+                raise gcmd.error("power_loss: can't tell which CANVAS lane "
+                                 "the print needs (tool %s)" % tool)
+            command, rerun = line or tool, line is not None
+            if toolchange:
+                # The colour flush may not have finished: do all of it.
+                m = re.search(r"PURGE_LENGTH=([0-9.]+)", line or "", re.I)
+                purge = float(m.group(1)) if m else None
+        elif name is None:
+            # Nothing was loaded: there is no filament to purge either.
+            return {"lane": None, "command": None, "purge": 0.,
+                    "rerun": False}
+        else:
+            command = "CHANGE_TOOL LANE=%s" % name
+
+        lane = afc.lanes.get(name)
+        if lane is None:
+            raise gcmd.error("power_loss: CANVAS lane %s no longer exists"
+                             % name)
+        loaded = afc.current
+        in_toolhead = bool(lane.get_toolhead_pre_sensor_state())
+        if loaded is not None and not in_toolhead:
+            raise gcmd.error(
+                "power_loss: CANVAS lists %s as loaded, but there is no "
+                "filament at the toolhead sensor. The outage probably "
+                "interrupted a filament change. Run UNSET_LANE_LOADED, check "
+                "that the filament is back in the CANVAS, and resume again."
+                % loaded)
+        if loaded is None and in_toolhead:
+            raise gcmd.error(
+                "power_loss: there is filament in the toolhead, but CANVAS "
+                "doesn't know from which lane. The outage probably "
+                "interrupted a filament change. If the filament is gripped "
+                "by the extruder, run SET_LANE_LOADED LANE=<its lane>. "
+                "Otherwise pull it back out of the toolhead. Then resume "
+                "again. This print needs %s." % name)
+        if loaded == name:
+            command = None
+        elif not lane.load_state:
+            raise gcmd.error("power_loss: this print needs CANVAS lane %s, "
+                             "which is empty. Load it and resume again."
+                             % name)
+        return {"lane": name, "command": command, "purge": purge,
+                "rerun": rerun}
+
+    def _load_lane(self, gcmd, plan, temp):
+        """Change to the lane the print needs. Cuts and unloads whatever is
+        loaded, then loads and purges, all through AFC."""
+        gcmd.respond_info("power_loss: loading CANVAS lane %s..."
+                          % plan["lane"])
+        # AFC homes Z by itself if it thinks an axis isn't homed, which would
+        # drive the nozzle into the part.
+        now = self.reactor.monotonic()
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        homed = kin.get_status(now)["homed_axes"]
+        if any(axis not in homed for axis in "xyz"):
+            raise gcmd.error("power_loss: not all axes are homed, refusing "
+                             "to change filament")
+        self.afc.error.reset_failure()   # left over from a failed attempt
+        # Outside a print AFC changes filament at the lane's material default
+        # (PLA 210, PETG 240...). Use the temperature the print was using.
+        lanes = list(self.afc.lanes.values())
+        lane_temps = [lane.extruder_temp for lane in lanes]
+        try:
+            if temp:
+                for lane in lanes:
+                    lane.extruder_temp = temp
+            self._run(gcmd, plan["command"])
+        finally:
+            for lane, lane_temp in zip(lanes, lane_temps):
+                lane.extruder_temp = lane_temp
+            self.afc.save_vars()
+        # AFC reports failures on the console instead of raising.
+        if self.afc.error_state or self.afc.current != plan["lane"]:
+            raise gcmd.error(
+                "power_loss: CANVAS could not load %s, so the print was not "
+                "resumed. The saved state is kept and the heaters are still "
+                "on. Clear the filament problem and resume again."
+                % plan["lane"])
+
+    # ------------------------------------------------------------------
+    # Resume sequence
+    # ------------------------------------------------------------------
+    def _run(self, gcmd, script):
+        # Current Kalico wants nested commands run through the command that
+        # started them; Klipper and older Kalico have no such method.
+        if hasattr(gcmd, "run_script"):
+            gcmd.run_script(script)
+        else:
+            self.gcode.run_script_from_command(script)
+
+    def _firmware_variable(self, name, default=None):
+        macro = self.printer.lookup_object("gcode_macro _global_var", None)
+        return getattr(macro, "variables", {}).get(name, default)
+
+    def _use_firmware_purge(self):
+        """COSMOS's own PURGE macro knows each printer's tray and wiper (the
+        CANVAS toolhead on a CC1 wipes differently from the stock one). An
+        explicit tray_macro still wins, and a plain CC1 keeps its sequence."""
+        return (not self.tray_macro_set
+                and (self.model == "cc2" or self.afc is not None)
+                and self.printer.lookup_object("gcode_macro PURGE", None)
+                is not None)
+
+    def _purge(self, gcmd, length):
+        """Purge and wipe at the tray. length None = firmware default.
+        Returns True if this left the filament retracted, as PURGE does."""
+        if length is not None and length <= 0.:
+            return False
+        if self._use_firmware_purge():
+            gcmd.respond_info("power_loss: purging at the tray...")
+            self._run(gcmd, "PURGE" if length is None
+                      else "PURGE PURGE_LENGTH=%.1f" % length)
+            return True
+        if not self.tray_macro:
+            # Never purge in place: the nozzle is over the part/bed.
+            gcmd.respond_info("power_loss: no tray_macro set, skipping "
+                              "purge and wipe")
+            return False
+        gcmd.respond_info("power_loss: purging at the tray...")
+        self._run(gcmd, self.tray_macro)
+        self._run(gcmd, "M83")
+        self._run(gcmd, "G1 E%.1f F300"
+                  % (self.purge_mm if length is None else length))
+        self._run(gcmd, "M400")
+        if self.do_wipe and self.afc is None:
+            lines = ["G1 F9000"]
+            for _ in range(4):
+                for i in range(8):
+                    lines.append("G1 X%d Y%d" % (187 - i * 2,
+                                                 265 if i % 2 == 0 else 263))
+                lines += ["G1 X187", "G1 Y263"]
+            lines.append("M400")
+            self._run(gcmd, "\n".join(lines))
+        return False
+
+    def _load_file(self, gcmd, path):
+        """M23, but also for files in subdirectories and on a USB stick,
+        which M23 only finds if with_subdirs is enabled."""
+        vsd = self.printer.lookup_object("virtual_sdcard")
+        rel = os.path.relpath(path, vsd.sdcard_dirname)
+        if os.sep not in rel:
+            self._run(gcmd, "M23 %s" % rel)
+        else:
+            vsd._reset_file()
+            vsd._load_file(gcmd, rel, check_subdirs=True)
 
     def _do_resume(self, gcmd, package_name):
         if not os.path.exists(self.save_path):
             raise gcmd.error("power_loss: no saved state at %s"
                              % self.save_path)
+        if self.printer.lookup_object("virtual_sdcard").is_active():
+            raise gcmd.error("power_loss: a print is running")
         with open(self.save_path) as f:
             full = json.load(f)
 
@@ -679,106 +1018,129 @@ class PowerLoss:
             raise gcmd.error("power_loss: no usable position data")
 
         missing = [k for k in ("gcode_position", "file_path", "file_position")
-                   if k not in pkg]
+                   if pkg.get(k) is None]
         if missing:
             raise gcmd.error("power_loss: incomplete '%s' package, missing: %s"
                              % (package_name, ", ".join(missing)))
         if not os.path.exists(pkg["file_path"]):
             raise gcmd.error("power_loss: gcode file not found: %s"
                              % pkg["file_path"])
+        with open(pkg["file_path"], "rb") as f:
+            f.seek(pkg["file_position"])
+            line = f.readline(4096).strip().upper()
+        if line.startswith(b"PRINT_START"):
+            raise gcmd.error("power_loss: the outage hit while the print was "
+                             "still starting, so there is nothing to resume. "
+                             "Run POWER_LOSS_DISCARD and start it again.")
+        canvas = self._plan_canvas(gcmd, full, pkg)
 
         gcmd.respond_info("power_loss: resuming from '%s' data" % package_name)
         self.prompt_attempts_left = 0
-        self._run('RESPOND TYPE=command MSG="action:prompt_end"')
+        self._respond_action("prompt_end")
 
         x, y, z = pkg["gcode_position"][0:3]
 
-        file_e, file_abs = self._derive_extrude_state(
+        file_e, absolute = self._derive_extrude_state(
             pkg["file_path"], pkg["file_position"])
-        if file_abs is None:
+        if absolute is None:
             absolute = pkg.get("absolute_extrude", True)
+        if file_e is not None:
+            e = file_e
+        else:
             e = (pkg["gcode_position"][3]
                  if len(pkg["gcode_position"]) > 3 else 0.)
-        else:
-            absolute = file_abs
-            e = file_e if file_e is not None else 0.
 
-        ext_t = full.get("extruder_target")
+        # The package's own values; older state files only have global ones.
+        ext_t = pkg.get("extruder_target") or full.get("extruder_target")
         bed_t = full.get("heater_bed_target")
 
         # 1. Nozzle to a movement-safe temp (may be stuck to the part).
         gcmd.respond_info("power_loss: heating nozzle before moving...")
         if bed_t:
-            self._run("M140 S%.1f" % bed_t)
+            self._run(gcmd, "M140 S%.1f" % bed_t)
         if ext_t:
-            self._run("M104 S%.1f" % ext_t)
-            self._run("TEMPERATURE_WAIT SENSOR=extruder MINIMUM=%.1f"
+            self._run(gcmd, "M104 S%.1f" % ext_t)
+            self._run(gcmd, "TEMPERATURE_WAIT SENSOR=extruder MINIMUM=%.1f"
                       % min(self.move_temp, ext_t))
 
         # 2. Real X/Y homing. Z is trusted from the save, hop for clearance.
         gcmd.respond_info("power_loss: hop + homing X Y...")
-        self._run("SET_KINEMATIC_POSITION Z=%.3f" % z)
-        self._run("G91")
-        self._run("G1 Z%.1f F%.0f" % (self.z_hop, self.travel_speed))
-        self._run("G90")
-        self._run("G28 X Y")
+        toolhead = self.printer.lookup_object("toolhead")
+        # After a failed attempt the bed has already moved: keep the Z that
+        # attempt established instead of declaring the saved one again.
+        z_now = toolhead.get_position()[2] if self.z_declared else z
+        kin_status = toolhead.get_kinematics().get_status(
+            self.reactor.monotonic())
+        z_limit = kin_status["axis_maximum"][2] - self.homing_override_z_lift
+        if canvas is not None:
+            z_limit -= self.afc.z_hop    # lifts again to change filament
+        z_up = max(z, min(z + self.z_hop, z_limit))
+        self._run(gcmd, "SET_KINEMATIC_POSITION Z=%.3f" % z_now)
+        self.z_declared = True
+        self._run(gcmd, "G90")
+        self._run(gcmd, "G1 Z%.3f F%.0f" % (z_up, self.travel_speed))
+        self._run(gcmd, "G28 X Y")
 
-        # [homing_override] zeroes Z and lifts by a known amount; fix up.
-        z_true = z + self.z_hop + self.homing_override_z_lift
-        self._run("SET_KINEMATIC_POSITION Z=%.3f" % z_true)
+        # [homing_override] lifts by a known amount; fix up.
+        z_true = z_up + self.homing_override_z_lift
+        self._run(gcmd, "SET_KINEMATIC_POSITION Z=%.3f" % z_true)
         gcmd.respond_info("power_loss: saved_z=%.3f -> declared Z=%.3f "
                           "(verify physically)" % (z, z_true))
 
-        # 3. Full temps, then purge/wipe at the tray.
+        # 3. Full temps, then the right filament, then purge/wipe at the tray.
         if bed_t:
-            self._run("M190 S%.1f" % bed_t)
+            self._run(gcmd, "M190 S%.1f" % bed_t)
         if ext_t:
-            self._run("M109 S%.1f" % ext_t)
-        if self.tray_macro:
-            gcmd.respond_info("power_loss: purging at the tray...")
-            self._run(self.tray_macro)
-            self._run("M83")
-            self._run("G1 E%.1f F300" % self.purge_mm)
-            self._run("M400")
-        else:
-            # Never purge in place: the nozzle is over the part/bed.
-            gcmd.respond_info("power_loss: no tray_macro set, skipping "
-                              "purge and wipe")
-        if self.tray_macro and self.do_wipe:
-            lines = ["G1 F9000"]
-            for _ in range(4):
-                for i in range(8):
-                    lines.append("G1 X%d Y%d" % (187 - i * 2,
-                                                 265 if i % 2 == 0 else 263))
-                lines += ["G1 X187", "G1 Y263"]
-            lines.append("M400")
-            self._run("\n".join(lines))
+            self._run(gcmd, "M109 S%.1f" % ext_t)
+        retracted = False
+        if canvas is not None and canvas["command"]:
+            self._load_lane(gcmd, canvas, ext_t)    # purges too
+            retracted = True
+            if ext_t:
+                self._run(gcmd, "M109 S%.1f" % ext_t)
+        elif ext_t:
+            retracted = self._purge(
+                gcmd, self.purge_mm if canvas is None else canvas["purge"])
 
         # 4. Travel back (elevated), lower, restore extruder/fan/speed.
         gcmd.respond_info("power_loss: moving to X=%.2f Y=%.2f Z=%.3f"
                           % (x, y, z))
-        self._run("G1 X%.3f Y%.3f F%.0f" % (x, y, self.travel_speed))
-        self._run("G1 Z%.3f F%.0f" % (z, self.travel_speed / 4.))
+        self._run(gcmd, "G90")
+        self._run(gcmd, "G1 X%.3f Y%.3f F%.0f" % (x, y, self.travel_speed))
+        self._run(gcmd, "G1 Z%.3f F%.0f" % (z, self.travel_speed / 4.))
+        if retracted and not (canvas and canvas["rerun"]):
+            # Undo the retract PURGE ends with. If the file repeats the tool
+            # change it expects the retracted state and handles it itself.
+            self._run(gcmd, "M83")
+            self._run(gcmd, "G1 E%.2f F1800"
+                      % float(self._firmware_variable("retract_amount", 2.)))
 
         if absolute:
-            self._run("G92 E%.5f" % e)
-            self._run("M82")
+            self._run(gcmd, "G92 E%.5f" % e)
+            self._run(gcmd, "M82")
         else:
-            self._run("G92 E0")
-            self._run("M83")
+            self._run(gcmd, "G92 E0")
+            self._run(gcmd, "M83")
 
-        fan = full.get("fan_speed")
+        fan = pkg.get("fan_speed")
+        if fan is None:
+            fan = full.get("fan_speed")
         if fan is not None:
-            self._run("M106 S%d" % round(fan * 255))
+            self._run(gcmd, "M106 S%d" % round(fan * 255))
         sf = pkg.get("speed_factor")
         if sf:
-            self._run("M220 S%.1f" % (sf * 100.))
+            self._run(gcmd, "M220 S%.1f" % (sf * 100.))
+        if ext_t and self._firmware_variable("target_extruder") is not None:
+            # Set by PRINT_START, which won't run again. The RESUME macro
+            # heats to it, so a later pause would otherwise resume cold.
+            self._run(gcmd, "SET_GCODE_VARIABLE MACRO=_global_var "
+                      "VARIABLE=target_extruder VALUE=%d" % round(ext_t))
 
         # 5. Reload file at the saved offset and go.
-        self._run("M23 %s" % os.path.basename(pkg["file_path"]))
-        self._run("M26 S%d" % pkg["file_position"])
+        self._load_file(gcmd, pkg["file_path"])
+        self._run(gcmd, "M26 S%d" % pkg["file_position"])
         gcmd.respond_info("power_loss: resuming print")
-        self._run("M24")
+        self._run(gcmd, "M24")
 
         try:
             os.remove(self.save_path)
@@ -786,6 +1148,7 @@ class PowerLoss:
             logging.error("power_loss: couldn't remove state file: %s", e)
         self.saved_already = False
         self.outage_since = None
+        self.z_declared = False
 
     # ------------------------------------------------------------------
     # Commands
@@ -796,17 +1159,25 @@ class PowerLoss:
         gcmd.respond_info(
             "model=%s sensor=GPIO%d charge=GPIO%d rail_guard=%s "
             "charge_done=%s saved=%s pending_resume=%s detection=%s "
-            "save_path_writable=%s"
+            "save_path_writable=%s canvas=%s"
             % (self.model, self.sensor_line, self.charge_line,
                self.rail_line, self.charge_done,
                self.saved_already, os.path.exists(self.save_path),
-               self.detection_method, self.save_path_ok))
+               self.detection_method, self.save_path_ok,
+               self._canvas_status()))
         if self.save_path_ok is False:
             gcmd.respond_info(self._save_path_warning())
 
+    def _canvas_status(self):
+        if self.afc is None:
+            return "no"
+        if not self.afc.prep_done:
+            return "starting"
+        return "yes(lane=%s)" % self.afc.current
+
     def cmd_DISCARD(self, gcmd):
         self.prompt_attempts_left = 0
-        self._run('RESPOND TYPE=command MSG="action:prompt_end"')
+        self._respond_action("prompt_end")
         if os.path.exists(self.save_path):
             os.remove(self.save_path)
             gcmd.respond_info("power_loss: state discarded")

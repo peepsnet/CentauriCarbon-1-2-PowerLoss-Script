@@ -1,9 +1,9 @@
 # Elegoo Centauri Carbon Power-Loss Recovery for Klipper (CC1 & CC2)
 
-# This is a work-in-progress. It does not work with any printers using CANVAS. I have to figure that out!!
+Power-loss recovery for the Elegoo Centauri Carbon 1 (CC1) and Centauri Carbon 2 (CC2), with or without the CANVAS multi-filament unit, running COSMOS firmware and Klipper.
 
-
-Power-loss recovery for the Elegoo Centauri Carbon 1 (CC1) and Centauri Carbon 2 (CC2) running COSMOS firmware and Klipper.
+> [!WARNING]
+> **CANVAS support is new and has not been tested on a real printer yet.** It was developed against the COSMOS sources from December 2026 and checked in a simulator. Try it on a cheap print first, and please [report how it goes](#reporting-problems).
 
 This project provides a custom Klipper power_loss module and installer that detect a mains power outage, save the current print state when possible, and offer print recovery after power is restored.
 
@@ -12,7 +12,8 @@ This project provides a custom Klipper power_loss module and installer that dete
 - Print-state preservation: Saves relevant print information when a print is running or paused.
 - Recovery options: Provides options to resume a saved print or discard the saved state.
 - COSMOS integration: Installs the Klipper module using an overlay mount to accommodate the firmware's read-only filesystem.
-- Multiple printer profiles: Includes separate configuration defaults for the Centauri Carbon 1 and Centauri Carbon 2.
+- Multiple printer profiles: Detects a Centauri Carbon 1 or 2 and uses the right defaults. It refuses to start with the other model's pins.
+- CANVAS support: Saves which filament was loaded and reloads it, if needed, before the print resumes. Detected automatically. See [CANVAS](#canvas).
 - Safety checks: Tests at startup that the state file location is writable, so a bad path or read-only mount is reported before an outage, not after.
 - Installer, update and removal support: Includes an installer with model selection, configuration options, an update procedure, and an uninstall procedure.
 
@@ -24,6 +25,7 @@ This project provides a custom Klipper power_loss module and installer that dete
 | ------------------------ | ------------------------------------------------------------------------------------------------ |
 | Centauri Carbon 1 (CC1)  | Built-in defaults (`printer_model: cc1`).                                                        |
 | Centauri Carbon 2 (CC2)  | COSMOS for the CC2 is in alpha. Defaults from Elegoo's official config (`printer_model: cc2`). The outage sensor is confirmed by an unplug test on a real CC2; the charge pin is not independently verified. See [Centauri Carbon 2](#centauri-carbon-2). |
+| Either model with CANVAS | Needs a COSMOS version with CANVAS support and `elegoo_canvas = True` in `cosmos.conf`. Simulator-tested only. See [CANVAS](#canvas). |
 
 > [!WARNING]
 > This module is experimental and has not been validated across printers or hardware revisions. Test it with a print you don't care about before relying on it. See [Known limitations](#known-limitations).
@@ -49,6 +51,7 @@ To keep it current, see [Update](#update).
 - [Hardware](#hardware)
 - [Centauri Carbon 1](#centauri-carbon-1)
 - [Centauri Carbon 2](#centauri-carbon-2)
+- [CANVAS](#canvas)
 - [Installation](#installation)
     - [Connecting over SSH](#connecting-over-ssh)
     - [Auto installing on the Centauri Carbon 1](#auto-installing-on-the-centauri-carbon-1)
@@ -121,7 +124,7 @@ jagonmo reported this from a real outage test on a CC1 with mains fully unplugge
 
 ## Centauri Carbon 1
 
-`printer_model: cc1` is the default, so on a CC1 you don't have to set the model at all. The module uses these defaults:
+The module reads the model from the printer itself, so on a CC1 you don't have to set `printer_model` at all. The module uses these defaults:
 
 ```ini
 [power_loss]
@@ -191,13 +194,36 @@ That confirms the sensor pin, polarity and the outage handler. Still **untested 
 
 Differences from `cc1`:
 
-- **No tray macro or wipe by default.** `tray_macro` is blank and the built-in wipe pattern is disabled. The wipe uses CC1 coordinates, so it is rejected for any model other than `cc1`. If `tray_macro` is blank, the resume skips the purge entirely rather than purging over the part. Point `tray_macro` at your own parking macro if you want a purge.
+- **The purge uses COSMOS's own `PURGE` macro**, which knows the CC2's tray and wiper. The built-in wipe pattern uses CC1 coordinates, so it is rejected for any model other than `cc1`. If your COSMOS build has no `PURGE` macro, the purge is skipped rather than done over the part. Set `tray_macro` to use your own parking macro instead, or set it blank to skip the purge.
 - **Re-check `homing_override_z_lift`.** It must match the Z lift in your CC2's `[homing_override]`.
 - **COSMOS for the CC2 is in alpha.** The module loaded and read its GPIOs on a tested CC2 running that build, so sysfs access works there, but alpha firmware can change between releases. Elegoo's CC2 config shows a different architecture from the CC1 (a separate DSP core running the motion MCU), so check the [COSMOS docs](https://docs.opencentauri.cc/klipper-conversion/cosmos/cosmos/), the CC2 [hardware pages](https://docs.opencentauri.cc/hardware/CC2/) and the [alpha announcement](https://discord.com/channels/1367538416539013122/1558535377344659488/1558535377344659488) for what your build supports.
 
 Use `printer_model: custom` for any other board. It has no GPIO defaults, so you must set `sensor_gpio` and `charge_gpio` yourself, and `rail_gpio` too so the rail line is guarded.
 
 If you confirm the CC2 behavior on real hardware (or find that a number is wrong), please open an issue or PR so the defaults can be corrected.
+
+## CANVAS
+
+CANVAS works the same way on both models. On COSMOS it is driven by the AFC add-on, and the module finds that when Klipper starts, so there is nothing to configure. `POWER_LOSS_STATUS` shows `canvas=yes(lane=CANVAS_2)` with the loaded lane, or `canvas=no`.
+
+**What is different with CANVAS**
+
+- **The loaded lane is saved** with each position. If the lane that is loaded after the outage isn't the one the print needs at the resume point, the resume cuts and unloads it, then loads and purges the right one. This happens above the part, before the nozzle goes back down. It is common with Resume Safe, which goes back to the start of the layer.
+- **An outage during a filament change** saves the position on the part, not the position at the tray or cutter. The resume then repeats that filament change.
+- **The purge uses COSMOS's `PURGE` macro**, because the CANVAS toolhead on a CC1 wipes differently from the stock one.
+- **The bypass is respected.** A print made through the bypass resumes without touching CANVAS.
+
+**If filament is stuck halfway.** An outage in the middle of a filament change can leave CANVAS's records and the real filament out of step. The resume checks this before it heats or moves anything, and stops with instructions if they disagree. The saved state is kept, so you can fix it and resume again:
+
+| Message | What to do |
+| ------- | ---------- |
+| A lane is listed as loaded, but there is no filament at the toolhead sensor | Run `UNSET_LANE_LOADED` and check that the filament is back in the CANVAS. |
+| There is filament in the toolhead, but CANVAS doesn't know from which lane | If the extruder grips the filament, run `SET_LANE_LOADED LANE=<lane>`, for example `CANVAS_2`. Otherwise pull it back out of the toolhead. |
+| The lane the print needs is empty | Load filament into that lane. |
+| CANVAS could not load the lane | The heaters are still on. Clear the jam, or run `POWER_LOSS_DISCARD` and turn the heaters off. |
+
+> [!WARNING]
+> Don't home Z (`G28` or `G28 Z`) while the part is on the bed, including while you clear a jam. The nozzle would hit the part.
 
 ## Installation
 
@@ -447,10 +473,10 @@ Updating means re-running the installer and then restarting Klipper. Re-running 
    Add `-s -- --model cc1` (or `cc2`) after `sh` to skip the model prompt. A normal update prints `Updated module through the mounted overlay` and `Overlay already mounted`. It also prints the `[power_loss]` config snippet again. Ignore that if you already have the section in `printer.cfg`.
 
    **No internet on the printer?** Download the new `install.sh` and `power_loss.py` to your computer, then run `scp install.sh power_loss.py root@<printer-ip>:/tmp/` and, on the printer, `sh /tmp/install.sh`.
-3. **Restart Klipper** so the new module loads. The old version keeps running until you do. Run this in the web interface's console, with no print running:
+3. **Reboot the printer** so the new module loads, with no print running. `RESTART` and `FIRMWARE_RESTART` are not enough: Klipper keeps the old version in memory. Run this over SSH, or `REBOOT_MACHINE` in the web interface's console:
 
-   ```
-   RESTART
+   ```sh
+   reboot
    ```
 
 4. **Check the result.** Run `POWER_LOSS_STATUS` and confirm the model, pins and `save_path_writable=True`. Then read the release notes or commit history for new or renamed options, and edit `printer.cfg` in the web interface if needed. See [Configuration](#configuration).
@@ -491,7 +517,7 @@ Also check that the `[power_loss]` section is still in `printer.cfg`. To update 
 
 #### Roll back to an older version
 
-Re-run the installer pinned to the older tag or commit, then run `RESTART`:
+Re-run the installer pinned to the older tag or commit, then reboot the printer:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/peepsnet/CentauriCarbon-1-2-PowerLoss-Script/<tag-or-commit>/install.sh | \
@@ -522,7 +548,7 @@ Every option has a default on `cc1`. `cc2` has pin defaults from Elegoo's config
 
 | Option                   | Default                          | Description                                                                                  |
 | ------------------------ | ----------------------------- | -------------------------------------------------------------------------------------------- |
-| `printer_model`          | `cc1`                         | `cc1`, `cc2` or `custom`. Selects the defaults below. `custom` has no GPIO defaults. |
+| `printer_model`          | detected, else `cc1`          | `cc1`, `cc2` or `custom`. Selects the defaults below. Startup fails if it names the wrong printer, because the CC2's sensor pin powers the bed controller on a CC1. `custom` has no GPIO defaults. |
 | `sensor_gpio`            | `192` on `cc1`, `201` on `cc2`, required on `custom` | Linux GPIO for outage detection.                                                           |
 | `charge_gpio`            | `65` on `cc1`, `116` on `cc2`, required on `custom` | Linux GPIO that enables supercap charging.                                                 |
 | `rail_gpio`              | `203` on `cc1` and `cc2`, none on `custom` | Supercap output-to-rail line. Never driven. Startup fails if it matches the sensor or charge pin. |
@@ -533,17 +559,17 @@ Every option has a default on `cc1`. `cc2` has pin defaults from Elegoo's config
 | `z_hop`                  | `10.0`                        | Safety lift (mm) before homing X/Y on resume.                                                |
 | `travel_speed`           | `3000`                        | Speed (mm/min) for hop and travel moves on resume.                                           |
 | `homing_override_z_lift`  | `5.0`                        | Must match the `G0 Z<N>` lift in your `[homing_override]` macro. See [limitations](#known-limitations). |
-| `purge_mm`               | `15.0`                        | Filament purged at the tray before resuming, to clear ooze.                                  |
+| `purge_mm`               | `15.0`                        | Filament purged at the tray before resuming, to clear ooze. `0` skips it. After a CANVAS filament change the change's own purge is used instead. |
 | `move_temp`              | `200.0`                       | Nozzle temperature to reach before any movement. The full target keeps heating in the background. |
-| `tray_macro`             | `MOVE_TO_TRAY` on `cc1`, blank otherwise | Macro that parks the toolhead at the purge tray. If blank, the purge and wipe are skipped. |
-| `wipe`                   | `True` on `cc1`, `False` otherwise | Run the built-in tray wipe pattern (CC1 coordinates). Rejected on any model other than `cc1`. |
+| `tray_macro`             | `MOVE_TO_TRAY` on `cc1`, COSMOS's `PURGE` macro on `cc2` and with CANVAS | Macro that parks the toolhead at the purge tray. If you set it, it replaces the default purge. If you set it blank, the purge and wipe are skipped. |
+| `wipe`                   | `True` on `cc1`, `False` otherwise | Run the built-in tray wipe pattern (CC1 coordinates). Rejected on any model other than `cc1`, and not used with CANVAS. |
 | `invert_sensor`          | `False`                       | Set to `True` if the sensor polarity turns out to be inverted.                               |
 
 ## Commands
 
 | Command                      | Description                                                                                                  |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `POWER_LOSS_STATUS [RECHECK=1]` | Shows monitor status: model, pins, charge state, pending resume, the active detection method and whether the state file location is writable (`save_path_writable`). `RECHECK=1` re-tests that location. |
+| `POWER_LOSS_STATUS [RECHECK=1]` | Shows monitor status: model, pins, charge state, pending resume, the active detection method whether the state file location is writable (`save_path_writable`), and CANVAS with its loaded lane. `RECHECK=1` re-tests that location. |
 | `POWER_LOSS_RESUME`          | Resumes from the exact position at the moment of the outage.                                                 |
 | `POWER_LOSS_RESUME_SAFE`     | Resumes from the last completed layer. It repeats part of a layer but avoids resuming mid-move or mid-wipe.  |
 | `POWER_LOSS_DISCARD`         | Deletes the saved state without resuming.                                                                    |
@@ -633,7 +659,7 @@ After power returns and the printer boots, take a minute to check before you cho
 
 - **The part is still stuck down.** If it has lifted, shifted or warped during the outage, choose **Discard** instead.
 - **Nothing is in the way.** Remove any plastic blobs or stringing from the nozzle and part. The module heats the nozzle before it moves, to help release anything stuck to it.
-- **Filament is loaded** and the spool isn't tangled.
+- **Filament is loaded** and the spool isn't tangled. With CANVAS, check every lane the print still needs.
 - **The G-code file is still there.** The resume reloads the file from the same path. If you printed from a USB stick, make sure it is still inserted.
 - **The purge area is clear** if you use a `tray_macro`.
 - **Stay near the printer** for the first minutes of the resume, ready to stop it.
@@ -657,9 +683,9 @@ When you choose a resume option, the module does the following:
 2. **Marks Z** at the saved height and hops up by `z_hop`.
 3. **Homes X/Y** with a real `G28 X Y`. This avoids trusting a saved XY position that may be off by several mm due to motion lookahead.
 4. **Corrects Z** for the `[homing_override]` lift: it re-declares Z as `saved_z + z_hop + homing_override_z_lift`.
-5. **Waits for full temperatures**, then runs `tray_macro` (default `MOVE_TO_TRAY` on `cc1`), purges `purge_mm` of filament and runs the wipe pattern. If no `tray_macro` is set, this step is skipped entirely.
+5. **Waits for full temperatures**, then gets the filament ready. With CANVAS and the wrong lane loaded, it changes to the right one, which includes a purge. Otherwise it purges `purge_mm` of filament and wipes, using `MOVE_TO_TRAY` and the built-in wipe on a plain CC1, or COSMOS's `PURGE` macro on a CC2 or with CANVAS.
 6. **Travels** to the saved X/Y while still elevated, then lowers to the saved Z.
-7. **Restores extruder state** by replaying the G-code file up to the resume offset to find the extrude mode (`M82`/`M83`) and last `E` value. It does not trust Klipper's live state. Fan and speed factor are also restored.
+7. **Restores extruder state** by searching the G-code file backwards from the resume offset for the extrude mode (`M82`/`M83`) and last `E` value. Fan and speed factor are also restored.
 8. **Reloads the file** with `M23`, `M26` and `M24`, and deletes the state file.
 
 The state file contains two position packages: `instant` (captured at the outage) and `checkpoint` (captured at the last layer change). Each package is only ever used as a whole. The module never mixes position and file offset from different packages.
@@ -671,15 +697,18 @@ When an outage is detected during a print, the module writes one small JSON file
 | Field                                  | Contents                                                                                  |
 | -------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `timestamp`                            | When the outage was handled.                                                              |
+| `canvas`                               | Whether CANVAS was in use.                                                                |
 | `extruder_target`, `heater_bed_target` | Heater target temperatures, restored on resume.                                           |
 | `fan_speed`, `print_duration`          | Part-cooling fan speed and the print time so far.                                         |
-| `instant`                              | Position package captured at the outage: G-code position, speed factor, extrude mode, G-code file path and file offset. |
+| `instant`                              | Position package captured at the outage: G-code position, speed factor, extrude mode, G-code file path and file offset, nozzle target and fan speed. With CANVAS also the lane, and whether a filament change was running. While paused or changing filament, the position is the one on the part, not where the toolhead is parked. |
 | `checkpoint`                           | The same package captured at the last layer change, plus the layer number.                |
 
 The file is deleted when a resume starts or when you discard it. Nothing is saved when the printer is idle. It contains your G-code file path, so redact that before sharing a copy in a bug report.
 
 ## Known limitations
 
+- **CANVAS is only simulator-tested.** No real CANVAS resume has been reported yet, on either model.
+- **An outage during `PRINT_START` can't be resumed.** Nothing has been printed yet, so discard the state and start the print again.
 - **`homing_override_z_lift` is printer-specific.** The Z correction assumes a real `G0 Z<N>` inside your `[homing_override]` macro. If you change that macro, this value becomes silently wrong.
 - **The wipe pattern and `MOVE_TO_TRAY` are CC1 specific.** The wipe coordinates are hardcoded, so the module only allows `wipe: True` with `printer_model: cc1`. Set `wipe: False` to skip it, or use `tray_macro` for your own sequence.
 - **Motor and heater power during an outage is unconfirmed.** The module assumes there is none and doesn't attempt an emergency retract or Z hop at outage time.
@@ -690,7 +719,7 @@ The file is deleted when a resume starts or when you discard it. Nothing is save
 - **A brief outage still runs the full flow.** Debounce filters noise and sub-`debounce_time` flickers, but any outage longer than that triggers the save and filesystem protection even if power returns a moment later.
 - **The resume leaves a visible seam** where the print continues. This is inherent to this kind of recovery.
 - **The debounce re-read ioctl is unverified** on this kernel. If it fails, the module saves on the edge alone.
-- **CC2 support is only partly tested.** The pin numbers come from Elegoo's config via a standard conversion. An unplug test on one idle CC2 confirmed the outage sensor and polarity, but a save during a real print, a resume, and the charge pin haven't been verified. The CC1 defaults come from known hardware, and even those have only had limited testing.
+- **CC2 support is only partly tested on hardware.** The pin numbers come from Elegoo's config via a standard conversion. An unplug test on one idle CC2 confirmed the outage sensor and polarity, but a save during a real print, a resume, and the charge pin haven't been verified. The CC1 defaults come from known hardware, and even those have only had limited testing.
 
 ## Troubleshooting
 
@@ -699,6 +728,9 @@ The file is deleted when a resume starts or when you discard it. Nothing is save
 | `Unknown command: POWER_LOSS_STATUS`      | The overlay isn't mounted or Klipper wasn't restarted. Run `ls /usr/share/klipper/klippy/extras/power_loss.py`. If the file is missing, re-run the installer (see [Update](#update)). |
 | Klipper won't start after an update       | See [If Klipper won't start after an update](#if-klipper-wont-start-after-an-update). |
 | `detection=polling`                       | The ioctl tier failed. Check `klippy.log` for the reason, for example `EBUSY` if something else owns the sensor GPIO. Polling still works. |
+| Startup error: `printer_model is 'cc2' but this printer is a 'cc1'` (or the reverse) | Remove `printer_model` from the `[power_loss]` section, or correct it. |
+| Startup or `POWER_LOSS_STATUS` shows `canvas=no`, but you have a CANVAS | Set `elegoo_canvas = True` in `cosmos.conf` and reboot. |
+| Klipper shuts down with `Timer too close` during a resume | Update the module. Older versions blocked Klipper while reading a large G-code file. |
 | Resume prompt never appears               | The prompt is retried for about 20 seconds after boot. Run `POWER_LOSS_RESUME_SAFE` manually.            |
 | Startup error: `no verified default GPIOs` | You set `printer_model: custom` without `sensor_gpio` and `charge_gpio`. Set them explicitly. |
 | `save_path_writable=False`, or a "cannot write the state file" warning | Run `POWER_LOSS_STATUS RECHECK=1`. Fix the path or mount (`mount \| grep data`, `df -h`) and run it again. A power outage would not be saved until this is `True`. |
@@ -713,14 +745,14 @@ The file is deleted when a resume starts or when you discard it. Nothing is save
 
 Please open an issue at [github.com/peepsnet/CentauriCarbon-1-2-PowerLoss-Script/issues](https://github.com/peepsnet/CentauriCarbon-1-2-PowerLoss-Script/issues). Including these makes it much easier to help:
 
-- Your **printer model** and **firmware** (COSMOS version, or the alpha build for the CC2).
+- Your **printer model**, whether it has a **CANVAS**, and the **firmware** (COSMOS version, or the alpha build for the CC2).
 - **How you installed** the module (one-line install, manual, or copied files).
 - The output of **`POWER_LOSS_STATUS`**.
 - The relevant **`klippy.log`** lines (search for `power_loss:`). The log is available from the Machine tab in the web interface.
 - What you **expected** and what actually happened, and whether the printer was printing, paused or idle.
 - The saved state file, if there is one, with the G-code file path redacted if you prefer.
 
-Results from other printers, both good and bad, are welcome, especially a CC1 test of this version and a full save-and-resume on a CC2.
+Results from other printers, both good and bad, are welcome, especially a CC1 test of this version a full save-and-resume on a CC2, and any resume with CANVAS.
 
 ## Resources
 
@@ -749,7 +781,7 @@ Results from other printers, both good and bad, are welcome, especially a CC1 te
 - **Hard-won findings.** Requesting GPIO edge events before exporting the pin through sysfs, because the kernel gives a line only one owner. Resending the resume prompt a few times after boot because the UI may not be connected yet.
 - **The names.** The module name, the command names and the config option names.
 
-**What this version adds:** `printer_model` profiles for CC1, CC2 and custom boards, with the CC2 pins taken from Elegoo's config. It also adds a configurable rail-pin guard, outage debounce, an atomic state save, saving only while a print is running, a configurable tray macro, a pin re-read after the debounce, a startup check of the state file location, and the GitHub installer with update and uninstall support.
+**What this version adds:** CANVAS support, `printer_model` profiles for CC1, CC2 and custom boards, with the CC2 pins taken from Elegoo's config. It also adds a configurable rail-pin guard, outage debounce, an atomic state save, saving only while a print is running, a configurable tray macro, a pin re-read after the debounce, a startup check of the state file location, and the GitHub installer with update and uninstall support.
 
 Thank you, jagonmo.
 
