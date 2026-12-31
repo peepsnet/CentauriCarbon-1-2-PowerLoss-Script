@@ -71,7 +71,8 @@
 #   POWER_LOSS_STATUS [RECHECK=1] | POWER_LOSS_RESUME | POWER_LOSS_RESUME_SAFE
 #   POWER_LOSS_DISCARD | POWER_LOSS_TEST_READ N=<n>
 #
-# Detection tiers: raw GPIO v1 ioctl edge events -> sysfs polling fallback.
+# Detection tiers: raw GPIO v2 ioctl edge events, backed by a slow level check
+# -> sysfs polling fallback.
 
 import os
 import re
@@ -87,27 +88,34 @@ GPIO_CHIP_PATH = "/dev/gpiochip0"
 BOARD_MODEL_PATH = "/proc/device-tree/model"
 SCAN_CHUNK = 128 * 1024                # bytes of gcode searched per reactor turn
 
-# ---- GPIO character device v1 uAPI (linux/gpio.h), stdlib only ----
-_HANDLE_INPUT = 1 << 0
-_EVENT_RISING = 1 << 0
-_EVENT_FALLING = 1 << 1
-_EVENT_BOTH = _EVENT_RISING | _EVENT_FALLING
-_EV_ID_RISING = 0x01
+LEVEL_CHECK_INTERVAL = 0.25            # backup level reads in the edge tier
 
-_EVREQ_FMT = "<3I32si"                 # lineoffset, handleflags, eventflags, label, fd
-_EVREQ_SIZE = struct.calcsize(_EVREQ_FMT)
-_EVDATA_SIZE = 16                      # u64 timestamp + u32 id (+ pad)
-_HANDLE_DATA_SIZE = 64                 # struct gpiohandle_data { u8 values[64]; }
+# ---- GPIO character device v2 uAPI (linux/gpio.h), stdlib only ----
+# Kernels no longer enable the older v1 uAPI by default (its ioctls then fail
+# with EINVAL). v2 has been there since Linux 5.10.
+_LINE_FLAG_INPUT = 1 << 2
+_LINE_FLAG_EDGE_RISING = 1 << 4
+_LINE_FLAG_EDGE_FALLING = 1 << 5
+_EV_ID_RISING = 1
+
+# struct gpio_v2_line_request: offsets[64], consumer, config.flags,
+# config.num_attrs, config padding + attrs (unused), num_lines,
+# event_buffer_size, padding, fd
+_LINEREQ_FMT = "<64I32sQI260xII20xi"
+_LINEREQ_SIZE = struct.calcsize(_LINEREQ_FMT)       # 592
+# struct gpio_v2_line_values: bits, mask
+_LINEVALS_FMT = "<QQ"
+# struct gpio_v2_line_event: timestamp_ns, id, offset, seqno, line_seqno, padding
+_LINEEVENT_FMT = "<QIIII24x"
+_LINEEVENT_SIZE = struct.calcsize(_LINEEVENT_FMT)   # 48
 
 
-def _ioc(direction, ioc_type, nr, size):
-    return (direction << 30) | (size << 16) | (ioc_type << 8) | nr
+def _iowr(ioc_type, nr, size):
+    return (3 << 30) | (size << 16) | (ioc_type << 8) | nr
 
 
-_IOC_WRITE, _IOC_READ = 1, 2
-_GET_LINEEVENT_IOCTL = _ioc(_IOC_READ | _IOC_WRITE, 0xB4, 0x04, _EVREQ_SIZE)
-_GET_LINE_VALUES_IOCTL = _ioc(_IOC_READ | _IOC_WRITE, 0xB4, 0x08,
-                              _HANDLE_DATA_SIZE)
+_GET_LINE_IOCTL = _iowr(0xB4, 0x07, _LINEREQ_SIZE)
+_LINE_GET_VALUES_IOCTL = _iowr(0xB4, 0x0E, struct.calcsize(_LINEVALS_FMT))
 
 
 # Per-model defaults. None means "unknown: the user must set it".
@@ -273,6 +281,7 @@ class PowerLoss:
         self.last_seen_layer = None
         self.outage_since = None      # monotonic time outage first seen
         self.debounce_timer = None
+        self.next_level_check = 0.
         self.afc = None               # AFC add-on (drives CANVAS), if loaded
         self.extruder_heater = None
         self.fan = None
@@ -319,29 +328,38 @@ class PowerLoss:
         except OSError as e:
             logging.warning("power_loss: can't open %s: %s", GPIO_CHIP_PATH, e)
             return None
+        fd = -1
         try:
-            label = b"power_loss".ljust(32, b"\x00")
-            req = struct.pack(_EVREQ_FMT, self.sensor_line, _HANDLE_INPUT,
-                              _EVENT_BOTH, label, 0)
-            res = fcntl.ioctl(chip_fd, _GET_LINEEVENT_IOCTL, req)
-            fd = struct.unpack(_EVREQ_FMT, res)[-1]
+            req = struct.pack(_LINEREQ_FMT, self.sensor_line, *[0] * 63,
+                              b"power_loss",
+                              _LINE_FLAG_INPUT | _LINE_FLAG_EDGE_RISING
+                              | _LINE_FLAG_EDGE_FALLING, 0, 1, 0, -1)
+            res = fcntl.ioctl(chip_fd, _GET_LINE_IOCTL, req)
+            fd = struct.unpack(_LINEREQ_FMT, res)[-1]
             os.set_blocking(fd, False)
+            self._read_line_value(fd)    # fall back now if this can't work
             return fd
         except Exception as e:
             logging.warning("power_loss: ioctl edge setup failed (%s); "
                             "falling back to polling", e)
+            if fd >= 0:
+                os.close(fd)             # free the line for sysfs
             return None
         finally:
             os.close(chip_fd)
+
+    @staticmethod
+    def _read_line_value(fd):
+        res = fcntl.ioctl(fd, _LINE_GET_VALUES_IOCTL,
+                          struct.pack(_LINEVALS_FMT, 0, 1))
+        return struct.unpack(_LINEVALS_FMT, res)[0] & 1
 
     def _read_level(self):
         """Current logical sensor level (0/1), or None on failure."""
         try:
             if self.sensor_pin is not None:
                 return self.sensor_pin.read()
-            buf = fcntl.ioctl(self.event_fd, _GET_LINE_VALUES_IOCTL,
-                              b"\x00" * _HANDLE_DATA_SIZE)
-            return buf[0]
+            return self._read_line_value(self.event_fd)
         except Exception as e:
             logging.error("power_loss: sensor read failed: %s", e)
             return None
@@ -484,7 +502,12 @@ class PowerLoss:
         self._check_layer_change()
         self._track_print_values(eventtime)
 
-        if self.sensor_pin is not None and not self.saved_already:
+        # Edges can get lost, and not every pin is known to deliver them, so
+        # the edge tier also reads the level now and then.
+        if (not self.saved_already
+                and (self.sensor_pin is not None
+                     or eventtime >= self.next_level_check)):
+            self.next_level_check = eventtime + LEVEL_CHECK_INTERVAL
             raw = self._read_level()
             if raw is not None:
                 self._record(raw)
@@ -493,8 +516,8 @@ class PowerLoss:
 
     def _handle_gpio_event(self, eventtime):
         try:
-            data = os.read(self.event_fd, _EVDATA_SIZE)
-            _, ev_id = struct.unpack("<QI", data[:12])
+            data = os.read(self.event_fd, _LINEEVENT_SIZE)
+            ev_id = struct.unpack(_LINEEVENT_FMT, data)[1]
             raw = 1 if ev_id == _EV_ID_RISING else 0
         except BlockingIOError:
             return
@@ -514,7 +537,7 @@ class PowerLoss:
             self.outage_since = None
 
     def _evaluate(self, eventtime, outage):
-        """Debounce for the polling tier: outage must persist."""
+        """Debounce for level reads: outage must persist."""
         if not outage:
             self.outage_since = None
             return

@@ -249,7 +249,7 @@ Then [add the config](#4-add-the-config) and reboot.
 
 Do these in order, and stop if one fails.
 
-1. **Read the sensor.** With mains on, run `POWER_LOSS_TEST_READ N=100`. With `detection=polling` you should see 100 zeros. If they are all ones, set `invert_sensor: True`. With `detection=ioctl` the list only holds changes, so it is normally empty.
+1. **Read the sensor.** With mains on, run `POWER_LOSS_TEST_READ N=100`. You should see only zeros. If they are all ones, set `invert_sensor: True`. With `detection=ioctl` the sensor is read four times a second, so wait 25 seconds after startup to see all 100.
 2. **Test while idle.** With no print running, unplug mains for about 10 seconds and plug it back in. Look for `power_loss: OUTAGE DETECTED` in `klippy.log`. Nothing is saved, because nothing was printing.
 3. **Test a print.** Start a small, cheap print and let it finish a few layers. Unplug mains, wait 10 seconds, and plug it back in.
 4. **Resume with Resume Safe** and stay at the printer, ready to stop it. The nozzle should heat, move up, home X and Y, purge at the tray, and only then return to the part.
@@ -482,8 +482,10 @@ flowchart TD
 
 The module tries two methods and shows the active one as `detection=` in the status:
 
-1. **`ioctl`:** the Linux kernel reports each change of the sensor pin, so nothing runs in between.
-2. **`polling`:** the module reads the pin every `poll_interval` seconds. It uses this if the first method isn't available, for example because another program holds the pin. A CC1 user reported this after updating to COSMOS 26.10.1.
+1. **`ioctl`:** the Linux kernel reports each change of the sensor pin, so an outage is noticed at once. As a backup, the module also reads the pin four times a second.
+2. **`polling`:** the module reads the pin every `poll_interval` seconds. It uses this if the first method isn't available, for example because another program holds the pin. The reason is in `klippy.log`.
+
+`ioctl` uses version 2 of the kernel's GPIO interface. Older versions of this module used version 1, which newer kernels turn off by default, so they fell back to `polling` on newer COSMOS versions with `Invalid argument` in the log ([issue 1](https://github.com/peepsnet/CentauriCarbon-1-2-PowerLoss-Script/issues/1)).
 
 If the pin can't be read again after `debounce_time`, the module saves anyway.
 
@@ -564,6 +566,7 @@ Look for lines starting with `power_loss:` in `klippy.log`, which you can downlo
 
 | Problem | What to do |
 | --- | --- |
+| `detection=polling` | Outages are still detected. If the log says `ioctl edge setup failed ([Errno 22] Invalid argument)`, [update the module](#update). |
 | An outage isn't detected | Run `POWER_LOSS_TEST_READ N=100`. If it shows ones with mains on, set `invert_sensor: True`. |
 | Detected, but nothing was saved | Nothing is saved unless a print is running or paused. Otherwise look for `failed to write state` in the log. |
 | The printer can't save files after an outage | Its filesystems are read-only. Reboot it. |
