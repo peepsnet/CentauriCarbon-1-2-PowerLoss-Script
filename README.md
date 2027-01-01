@@ -78,7 +78,7 @@ You need a printer that already runs COSMOS, its IP address, and no print runnin
 | CC1 | jagonmo cut the power on a real CC1 with the original module, and the board stayed alive for about 5–15 seconds. A CC1 user also reported successful resumes with an earlier version of this module, and later failures with a large file ([issue 1](https://github.com/peepsnet/CentauriCarbon-1-2-PowerLoss-Script/issues/1)). | Save and resume passed |
 | CC2 | With an earlier version on one idle CC2: the sensor pin, its polarity, outage detection and the read-only remount all worked. Not tested: a save during a print, a resume, and the charge pin. | Save and resume passed |
 | CC1 with CANVAS | Not tested | Save and resume passed |
-| CC2 with CANVAS | Not tested | Save and resume passed |
+| CC2 with CANVAS | With the current version on one idle CC2: it found the CANVAS and the loaded lane, ran 13 hours without a false alarm, detected an unplugged mains cable with `detection=ioctl`, made the filesystems read-only, and started normally afterwards. Not tested: a save during a print, and a resume. | Save and resume passed |
 
 The simulator ran the real COSMOS Klipper code, macros and CANVAS add-on with simulated controllers. It covered outages in the middle of a layer, while paused and during a filament change, and a filament jam during the resume. The CANVAS motors, filament sensors and temperatures were faked, so it can't show how real filament behaves, whether the sensor fires on your printer, or whether the supercapacitor lasts long enough.
 
